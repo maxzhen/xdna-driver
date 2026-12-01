@@ -245,10 +245,6 @@ struct amdxdna_drv_cmd {
 };
 
 union amdxdna_job_priv {
-	/* aie2 kernel submission */
-	struct {
-		struct dma_fence	*fence;
-	} aie2;
 	/* aie4 kernel submission: queue linkage + job state */
 	struct {
 		struct list_head	list;
@@ -260,9 +256,11 @@ struct amdxdna_sched_job {
 	struct kref		refcnt;
 	struct amdxdna_hwctx	*hwctx;
 	struct mm_struct	*mm;
-	/* set after job_submit_cnt is incremented; for validation only */
+	/* set between amdxdna_job_start() and amdxdna_job_done(); for validation only */
 	bool			submitted;
 	u64			seq;
+	/* Signaled by the backend when the job completes or fails */
+	struct dma_fence	*fence;
 	struct amdxdna_drv_cmd	*drv_cmd;
 	struct amdxdna_gem_obj	*cmd_bo;
 	/*
@@ -277,7 +275,6 @@ struct amdxdna_sched_job {
 	struct drm_gem_object	*bos[] __counted_by(bo_cnt);
 };
 
-#define aie2_job_fence       priv.aie2.fence
 #define aie4_job_list        priv.aie4.list
 #define aie4_job_state       priv.aie4.state
 
@@ -343,6 +340,8 @@ int amdxdna_cmd_set_error(struct amdxdna_gem_obj *abo,
 			  enum ert_cmd_state error_state,
 			  void *err_data, size_t size);
 
+void amdxdna_job_start(struct amdxdna_sched_job *job);
+void amdxdna_job_done(struct amdxdna_sched_job *job, int error);
 void amdxdna_job_cleanup(struct amdxdna_sched_job *job);
 bool amdxdna_client_has_pending_jobs(struct amdxdna_client *client);
 void amdxdna_client_wait_idle(struct amdxdna_client *client);

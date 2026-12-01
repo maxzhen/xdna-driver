@@ -1501,7 +1501,7 @@ static void aie4_job_release(struct kref *ref)
 	kfree(job);
 }
 
-static void job_done(struct amdxdna_sched_job *job)
+static void job_done(struct amdxdna_sched_job *job, int error)
 {
 	amdxdna_io_stats_job_done(job->hwctx->client);
 	job->aie4_job_state = AIE4_JOB_STATE_DONE;
@@ -1511,12 +1511,13 @@ static void job_done(struct amdxdna_sched_job *job)
 	 * runs, so its mm must stay alive until completion.
 	 */
 	mmput_async(job->mm);
+	amdxdna_job_done(job, error);
 	kref_put(&job->refcnt, aie4_job_release);
 }
 
 static void job_complete(struct amdxdna_sched_job *job)
 {
-	job_done(job);
+	job_done(job, 0);
 }
 
 /*
@@ -1548,7 +1549,7 @@ static void job_abort(struct amdxdna_sched_job *job)
 	 */
 	if (get_read_index(hwctx) <= job->seq)
 		update_read_index(hwctx, job->seq + 1);
-	job_done(job);
+	job_done(job, -ECANCELED);
 }
 
 /*
@@ -1568,7 +1569,7 @@ static void job_timeout(struct amdxdna_sched_job *job)
 
 	amdxdna_cmd_set_state(job->cmd_bo, ERT_CMD_STATE_TIMEOUT);
 	update_read_index(hwctx, job->seq + 1);
-	job_done(job);
+	job_done(job, -ETIMEDOUT);
 }
 
 static void job_worker(struct work_struct *work)
@@ -1900,8 +1901,7 @@ int aie4_cmd_submit(struct amdxdna_hwctx *hwctx, struct amdxdna_sched_job *job, 
 		}
 		down_read(&xdna->notifier_lock);
 	}
-	atomic64_inc(&hwctx->job_submit_cnt);
-	job->submitted = true;
+	amdxdna_job_start(job);
 	up_read(&xdna->notifier_lock);
 
 	/*
@@ -1922,13 +1922,13 @@ int aie4_cmd_submit(struct amdxdna_hwctx *hwctx, struct amdxdna_sched_job *job, 
 	ret = wait_event_interruptible(priv->job_list_wq,
 				       READ_ONCE(priv->pending_head) == job);
 	if (ret)
-		goto put_mm_dec;
+		goto job_failed;
 
 	mutex_lock(&hwctx->io_lock);
 	ret = submit_job_cmds(hwctx, job);
 	if (ret) {
 		mutex_unlock(&hwctx->io_lock);
-		goto put_mm_dec;
+		goto job_failed;
 	}
 
 	list_move_tail(&job->aie4_job_list, &priv->running_job_list);
@@ -1942,10 +1942,10 @@ int aie4_cmd_submit(struct amdxdna_hwctx *hwctx, struct amdxdna_sched_job *job, 
 	queue_work(priv->job_work_q, &priv->job_work);
 	return 0;
 
-put_mm_dec:
+job_failed:
 	cancel_pending_job(hwctx, job);
-	atomic64_dec(&hwctx->job_submit_cnt);
-	wake_up(&hwctx->job_free_wq);
+	/* Nothing was published: the job ends here. */
+	amdxdna_job_done(job, ret);
 put_mm:
 	mmput(job->mm);
 	return ret;
