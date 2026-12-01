@@ -7,6 +7,7 @@
 #define _AMDXDNA_GEM_H_
 
 #include <drm/drm_gem_shmem_helper.h>
+#include <linux/dma-resv.h>
 #include <linux/hmm.h>
 #include <linux/iova.h>
 #include "amdxdna_drv.h"
@@ -18,6 +19,8 @@
 struct amdxdna_hmm_ctx {
 	struct kref			refcnt;
 	struct list_head		bo_invalid_list; /* protected by xdna->notifier_lock */
+	/* Holds the fence of every job the client submitted, as BOOKKEEP. */
+	struct dma_resv			resv;
 };
 
 struct amdxdna_umap {
@@ -173,7 +176,9 @@ int amdxdna_hmm_register(struct amdxdna_gem_obj *abo,
 void amdxdna_hmm_unregister(struct amdxdna_gem_obj *abo,
 			    struct mm_struct *mm,
 			    unsigned long addr, unsigned long len);
-int amdxdna_client_populate_ranges(struct amdxdna_client *client);
+int amdxdna_hmm_ctx_submit_lock(struct amdxdna_client *client);
+void amdxdna_hmm_ctx_add_fence(struct amdxdna_client *client, struct dma_fence *fence);
+void amdxdna_hmm_ctx_submit_unlock(struct amdxdna_client *client);
 
 struct amdxdna_hmm_ctx *amdxdna_hmm_ctx_create(void);
 void amdxdna_hmm_ctx_put(struct amdxdna_hmm_ctx *ctx);

@@ -244,6 +244,7 @@ struct amdxdna_hmm_ctx *amdxdna_hmm_ctx_create(void)
 
 	kref_init(&ctx->refcnt);
 	INIT_LIST_HEAD(&ctx->bo_invalid_list);
+	dma_resv_init(&ctx->resv);
 	return ctx;
 }
 
@@ -253,6 +254,7 @@ static void amdxdna_hmm_ctx_release(struct kref *ref)
 
 	/* A BO leaves the list before it drops its reference. */
 	WARN_ON(!list_empty(&ctx->bo_invalid_list));
+	dma_resv_fini(&ctx->resv);
 	kfree(ctx);
 }
 
@@ -343,34 +345,25 @@ static bool amdxdna_hmm_invalidate(struct mmu_interval_notifier *mni,
 {
 	struct amdxdna_umap *mapp = container_of(mni, struct amdxdna_umap, notifier);
 	struct amdxdna_gem_obj *abo = mapp->abo;
-	struct amdxdna_client *client;
+	struct amdxdna_hmm_ctx *ctx;
 	struct amdxdna_dev *xdna;
-	int srcu_idx;
 
 	xdna = to_xdna_dev(to_gobj(abo)->dev);
 
 	if (!mmu_notifier_range_blockable(range))
 		return false;
 
+	down_write(&xdna->notifier_lock);
 	/*
-	 * abo->client is written under abo->lock (in amdxdna_gem_obj_open/close).
-	 * Hold abo->lock while reading client and taking srcu_read_lock so that
-	 * abo->client cannot be cleared between the read and the srcu lock.
-	 * Once srcu_read_lock is held, client cannot be destroyed
-	 * (amdxdna_hwctx_destroy_rcu calls synchronize_srcu which blocks until
-	 * all readers exit), so we can drop abo->lock.
+	 * abo->hmm_ctx is set under notifier_lock when the BO is opened, and
+	 * then kept until the BO is freed, which removes this notifier first.
+	 * A BO not opened yet has none; open puts it on the list if needed.
 	 */
-	mutex_lock(&abo->lock);
-	client = abo->client;
-	if (client)
-		srcu_idx = srcu_read_lock(&client->hwctx_srcu);
-	mutex_unlock(&abo->lock);
-
+	ctx = abo->hmm_ctx;
 	XDNA_DBG(xdna, "Invalidating range 0x%lx, 0x%lx, type %d, evt %d, pending jobs %d",
 		 mapp->range.start, mapp->range.end, abo->type, range->event,
-		 client && amdxdna_client_has_pending_jobs(client));
+		 ctx && !dma_resv_test_signaled(&ctx->resv, DMA_RESV_USAGE_BOOKKEEP));
 
-	down_write(&xdna->notifier_lock);
 	if (range->event == MMU_NOTIFY_UNMAP) {
 		/*
 		 * The application tore down its own mapping (munmap, mremap,
@@ -382,24 +375,24 @@ static bool amdxdna_hmm_invalidate(struct mmu_interval_notifier *mni,
 			queue_work(xdna->notifier_wq, &abo->hmm_unreg_work);
 		}
 	} else {
-		if (abo->hmm_ctx && list_empty(&abo->node))
-			list_add_tail(&abo->node, &abo->hmm_ctx->bo_invalid_list);
+		if (ctx && list_empty(&abo->node))
+			list_add_tail(&abo->node, &ctx->bo_invalid_list);
 		abo->mem.map_invalid = true;
 		mapp->invalid = true;
 	}
 	mmu_interval_set_seq(&mapp->notifier, cur_seq);
 	up_write(&xdna->notifier_lock);
 
-	if (client) {
-		/*
-		 * Pages change under a live mapping (reclaim, migration, CoW) or
-		 * the mm is going away (RELEASE at exit, before our file release
-		 * runs): stop device access before returning.
-		 */
-		if (range->event != MMU_NOTIFY_UNMAP)
-			amdxdna_client_wait_idle(client);
-		srcu_read_unlock(&client->hwctx_srcu, srcu_idx);
-	}
+	/*
+	 * Pages change under a live mapping (reclaim, migration, CoW) or the
+	 * mm is going away (RELEASE at exit, before our file release runs):
+	 * stop device access before returning. Every job of the owning client
+	 * started so far has its fence in the resv; a later submit finds the
+	 * BO invalid and faults the range back in first.
+	 */
+	if (ctx && range->event != MMU_NOTIFY_UNMAP)
+		dma_resv_wait_timeout(&ctx->resv, DMA_RESV_USAGE_BOOKKEEP, false,
+				      MAX_SCHEDULE_TIMEOUT);
 
 	return true;
 }
@@ -1834,7 +1827,7 @@ again:
 	 * during an active invalidation cannot complete range population — it
 	 * keeps retrying until the notifier returns. New jobs therefore cannot
 	 * be pushed to the device while the mapping is being torn down, and
-	 * amdxdna_client_wait_idle() drains only the jobs already in flight at
+	 * the notifier waits only for the jobs already in the hmm_ctx resv at
 	 * the time of invalidation. An MMU_NOTIFY_UNMAP invalidation does not
 	 * drain: the application unmapped the range itself, and such a range is
 	 * marked unmapped and never repopulated here.
@@ -1858,7 +1851,7 @@ put_mm:
 	return ret;
 }
 
-int amdxdna_client_populate_ranges(struct amdxdna_client *client)
+static int amdxdna_client_populate_ranges(struct amdxdna_client *client)
 {
 	struct amdxdna_dev *xdna = client->xdna;
 	struct amdxdna_gem_obj *abo;
@@ -1895,4 +1888,56 @@ int amdxdna_client_populate_ranges(struct amdxdna_client *client)
 	}
 
 	return ret;
+}
+
+/*
+ * Prepare to submit a job of @client. Fault invalidated ranges back in, then
+ * return with the hmm_ctx resv locked, a fence slot reserved and notifier_lock
+ * read-held, with no BO left invalid. The notifier cannot mark a BO invalid
+ * until amdxdna_hmm_ctx_submit_unlock(), so a job started in between, with its
+ * fence added by amdxdna_hmm_ctx_add_fence(), is tracked by the time it runs.
+ *
+ * The resv is not held while faulting, which takes mmap_lock, and is taken
+ * before notifier_lock, which reclaim takes.
+ */
+int amdxdna_hmm_ctx_submit_lock(struct amdxdna_client *client)
+{
+	struct amdxdna_hmm_ctx *ctx = client->hmm_ctx;
+	struct amdxdna_dev *xdna = client->xdna;
+	int ret;
+
+	while (true) {
+		ret = dma_resv_lock_interruptible(&ctx->resv, NULL);
+		if (ret)
+			return ret;
+
+		ret = dma_resv_reserve_fences(&ctx->resv, 1);
+		if (ret) {
+			dma_resv_unlock(&ctx->resv);
+			return ret;
+		}
+
+		down_read(&xdna->notifier_lock);
+		if (list_empty(&ctx->bo_invalid_list))
+			return 0;
+		up_read(&xdna->notifier_lock);
+		dma_resv_unlock(&ctx->resv);
+
+		ret = amdxdna_client_populate_ranges(client);
+		if (ret) {
+			XDNA_ERR(xdna, "Populate ranges failed, ret %d", ret);
+			return ret;
+		}
+	}
+}
+
+void amdxdna_hmm_ctx_add_fence(struct amdxdna_client *client, struct dma_fence *fence)
+{
+	dma_resv_add_fence(&client->hmm_ctx->resv, fence, DMA_RESV_USAGE_BOOKKEEP);
+}
+
+void amdxdna_hmm_ctx_submit_unlock(struct amdxdna_client *client)
+{
+	up_read(&client->xdna->notifier_lock);
+	dma_resv_unlock(&client->hmm_ctx->resv);
 }

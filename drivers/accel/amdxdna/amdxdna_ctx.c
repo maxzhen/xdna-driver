@@ -821,6 +821,13 @@ put_bos:
 cmd_put:
 	amdxdna_gem_put_obj_async(job->cmd_bo);
 put_fence:
+	/*
+	 * A backend can fail after adding the fence to the hmm_ctx resv, as
+	 * AIE4 does when its pending-list wait is interrupted. Signal it so the
+	 * resv does not keep an unsignaled fence of a job that never ran.
+	 */
+	dma_fence_set_error(job->fence, ret);
+	dma_fence_signal(job->fence);
 	dma_fence_put(job->fence);
 free_job:
 	if (job->mm)

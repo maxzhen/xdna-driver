@@ -1982,19 +1982,13 @@ int aie4_cmd_submit(struct amdxdna_hwctx *hwctx, struct amdxdna_sched_job *job, 
 		return -ESRCH;
 	}
 
-	down_read(&xdna->notifier_lock);
-	while (!list_empty(&client->hmm_ctx->bo_invalid_list)) {
-		up_read(&xdna->notifier_lock);
-		ret = amdxdna_client_populate_ranges(client);
-		if (ret) {
-			XDNA_ERR(xdna, "Populate ranges failed, ret %d", ret);
-			goto put_mm;
-		}
-		down_read(&xdna->notifier_lock);
-	}
+	ret = amdxdna_hmm_ctx_submit_lock(client);
+	if (ret)
+		goto put_mm;
+	amdxdna_hmm_ctx_add_fence(client, job->fence);
 	atomic64_inc(&hwctx->job_submit_cnt);
 	job->submitted = true;
-	up_read(&xdna->notifier_lock);
+	amdxdna_hmm_ctx_submit_unlock(client);
 
 	/*
 	 * Wait until this job is at the head of the pending list before touching

@@ -1237,17 +1237,11 @@ int aie2_cmd_submit(struct amdxdna_hwctx *hwctx, struct amdxdna_sched_job *job, 
 		goto up_sem;
 	}
 
-	down_read(&xdna->notifier_lock);
-	while (!list_empty(&client->hmm_ctx->bo_invalid_list)) {
-		up_read(&xdna->notifier_lock);
-		ret = amdxdna_client_populate_ranges(client);
-		if (ret) {
-			XDNA_ERR(xdna, "Populate ranges failed, ret %d", ret);
-			goto free_chain;
-		}
-		down_read(&xdna->notifier_lock);
-	}
+	ret = amdxdna_hmm_ctx_submit_lock(client);
+	if (ret)
+		goto free_chain;
 
+	amdxdna_hmm_ctx_add_fence(client, job->fence);
 	mutex_lock(&hwctx->priv->io_lock);
 	job->seq = hwctx->priv->seq++;
 	if (job->drv_cmd)
@@ -1263,7 +1257,7 @@ int aie2_cmd_submit(struct amdxdna_hwctx *hwctx, struct amdxdna_sched_job *job, 
 	/* job may be freed now, do not access it */
 	mutex_unlock(&hwctx->priv->io_lock);
 
-	up_read(&xdna->notifier_lock);
+	amdxdna_hmm_ctx_submit_unlock(client);
 
 	return 0;
 
