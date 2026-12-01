@@ -1526,6 +1526,7 @@ static void job_done(struct amdxdna_sched_job *job)
 	 * runs, so its mm must stay alive until completion.
 	 */
 	mmput_async(job->mm);
+	dma_fence_signal(job->fence);
 	kref_put(&job->refcnt, aie4_job_release);
 }
 
@@ -1563,6 +1564,7 @@ static void job_abort(struct amdxdna_sched_job *job)
 	 */
 	if (get_read_index(hwctx) <= job->seq)
 		update_read_index(hwctx, job->seq + 1);
+	dma_fence_set_error(job->fence, -ECANCELED);
 	job_done(job);
 }
 
@@ -1628,6 +1630,7 @@ static void job_timeout(struct amdxdna_sched_job *job)
 
 	amdxdna_cmd_set_state(job->cmd_bo, ERT_CMD_STATE_TIMEOUT);
 	update_read_index(hwctx, job->seq + 1);
+	dma_fence_set_error(job->fence, -ETIMEDOUT);
 	job_done(job);
 }
 

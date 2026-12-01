@@ -50,44 +50,6 @@ static inline void aie2_tdr_signal(struct amdxdna_dev *xdna)
 	WRITE_ONCE(ndev->tdr_status, AIE2_TDR_SIGNALED);
 }
 
-struct aie2_fence {
-	struct dma_fence	base;
-	spinlock_t		lock; /* for base */
-	struct device		*dev;
-};
-
-static const char *aie2_fence_get_driver_name(struct dma_fence *fence)
-{
-	return KBUILD_MODNAME;
-}
-
-static const char *aie2_fence_get_timeline_name(struct dma_fence *fence)
-{
-	struct aie2_fence *xdna_fence = container_of(fence, struct aie2_fence, base);
-
-	return dev_name(xdna_fence->dev);
-}
-
-static const struct dma_fence_ops aie2_fence_ops = {
-	.get_driver_name = aie2_fence_get_driver_name,
-	.get_timeline_name = aie2_fence_get_timeline_name,
-};
-
-static struct dma_fence *aie2_fence_create(struct amdxdna_hwctx *hwctx)
-{
-	struct aie2_fence *fence;
-
-	fence = kzalloc_obj(*fence);
-	if (!fence)
-		return NULL;
-
-	fence->dev = hwctx->client->xdna->ddev.dev;
-	spin_lock_init(&fence->lock);
-	dma_fence_init(&fence->base, &aie2_fence_ops, &fence->lock,
-		       dma_fence_context_alloc(1), 0, 0);
-	return &fence->base;
-}
-
 static void aie2_cmd_release(struct kref *ref)
 {
 	struct amdxdna_drv_cmd *drv_cmd = container_of(ref, struct amdxdna_drv_cmd, refcnt);
@@ -106,7 +68,6 @@ static void aie2_job_release(struct kref *ref)
 
 	job = container_of(ref, struct amdxdna_sched_job, refcnt);
 	amdxdna_job_cleanup(job);
-	dma_fence_put(job->aie2_job_fence);
 	if (job->drv_cmd)
 		aie2_cmd_put(job->drv_cmd);
 	kfree(job);
@@ -297,7 +258,7 @@ static void aie2_job_free(struct amdxdna_sched_job *job)
 static void
 aie2_sched_notify(struct amdxdna_sched_job *job)
 {
-	struct dma_fence *fence = job->aie2_job_fence;
+	struct dma_fence *fence = job->fence;
 
 	trace_xdna_job_queue(job->hwctx->name, job->seq,
 			     atomic64_read(&job->hwctx->job_submit_cnt) -
@@ -553,8 +514,8 @@ abort_job:
 		job->drv_cmd->result = U32_MAX;
 	else
 		amdxdna_cmd_set_error(job->cmd_bo, job, 0, ERT_CMD_STATE_ABORT, NULL, 0);
-	dma_fence_set_error(job->aie2_job_fence, ret);
-	dma_fence_signal(job->aie2_job_fence);
+	dma_fence_set_error(job->fence, ret);
+	dma_fence_signal(job->fence);
 	aie2_job_free(job);
 }
 
@@ -1276,20 +1237,13 @@ int aie2_cmd_submit(struct amdxdna_hwctx *hwctx, struct amdxdna_sched_job *job, 
 		goto up_sem;
 	}
 
-	job->aie2_job_fence = aie2_fence_create(hwctx);
-	if (!job->aie2_job_fence) {
-		XDNA_ERR(xdna, "Failed to create fence");
-		ret = -ENOMEM;
-		goto free_chain;
-	}
-
 	down_read(&xdna->notifier_lock);
 	while (!list_empty(&client->hmm_ctx->bo_invalid_list)) {
 		up_read(&xdna->notifier_lock);
 		ret = amdxdna_client_populate_ranges(client);
 		if (ret) {
 			XDNA_ERR(xdna, "Populate ranges failed, ret %d", ret);
-			goto put_fence;
+			goto free_chain;
 		}
 		down_read(&xdna->notifier_lock);
 	}
@@ -1301,7 +1255,7 @@ int aie2_cmd_submit(struct amdxdna_hwctx *hwctx, struct amdxdna_sched_job *job, 
 	atomic64_inc(&hwctx->job_submit_cnt);
 	job->submitted = true;
 	*seq = job->seq;
-	drm_syncobj_add_point(hwctx->priv->syncobj, chain, job->aie2_job_fence, *seq);
+	drm_syncobj_add_point(hwctx->priv->syncobj, chain, job->fence, *seq);
 	if (hwctx->priv->job_paused)
 		list_add_tail(&job->aie2_job_paused_list, &hwctx->priv->paused_job_list);
 	else
@@ -1313,8 +1267,6 @@ int aie2_cmd_submit(struct amdxdna_hwctx *hwctx, struct amdxdna_sched_job *job, 
 
 	return 0;
 
-put_fence:
-	dma_fence_put(job->aie2_job_fence);
 free_chain:
 	dma_fence_chain_free(chain);
 up_sem:

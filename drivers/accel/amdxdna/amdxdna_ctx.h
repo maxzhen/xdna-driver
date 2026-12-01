@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * Copyright (C) 2022-2024, Advanced Micro Devices, Inc.
+ * Copyright (C) 2022-2026, Advanced Micro Devices, Inc.
  */
 
 #ifndef _AMDXDNA_CTX_H_
@@ -235,7 +235,6 @@ struct amdxdna_drv_cmd {
 union amdxdna_job_priv {
 	/* aie2 kernel submission */
 	struct {
-		struct dma_fence	*fence;
 		struct list_head	paused_list;
 	} aie2;
 	/* aie4 kernel submission: queue linkage + job state */
@@ -252,6 +251,8 @@ struct amdxdna_sched_job {
 	/* set after job_submit_cnt is incremented; for validation only */
 	bool			submitted;
 	u64			seq;
+	/* Signaled by the backend when the job completes or fails */
+	struct dma_fence	*fence;
 	struct amdxdna_drv_cmd	*drv_cmd;
 	struct amdxdna_gem_obj	*cmd_bo;
 	union amdxdna_job_priv	priv;
@@ -259,7 +260,6 @@ struct amdxdna_sched_job {
 	struct drm_gem_object	*bos[] __counted_by(bo_cnt);
 };
 
-#define aie2_job_fence       priv.aie2.fence
 #define aie2_job_paused_list priv.aie2.paused_list
 #define aie4_job_list        priv.aie4.list
 #define aie4_job_state       priv.aie4.state
