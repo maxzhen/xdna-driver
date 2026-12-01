@@ -234,8 +234,37 @@ static void amdxdna_gem_free_work(struct work_struct *work)
 	drm_dev_put(ddev);
 }
 
+struct amdxdna_hmm_ctx *amdxdna_hmm_ctx_create(void)
+{
+	struct amdxdna_hmm_ctx *ctx;
+
+	ctx = kzalloc_obj(*ctx);
+	if (!ctx)
+		return NULL;
+
+	kref_init(&ctx->refcnt);
+	INIT_LIST_HEAD(&ctx->bo_invalid_list);
+	return ctx;
+}
+
+static void amdxdna_hmm_ctx_release(struct kref *ref)
+{
+	struct amdxdna_hmm_ctx *ctx = container_of(ref, struct amdxdna_hmm_ctx, refcnt);
+
+	/* A BO leaves the list before it drops its reference. */
+	WARN_ON(!list_empty(&ctx->bo_invalid_list));
+	kfree(ctx);
+}
+
+void amdxdna_hmm_ctx_put(struct amdxdna_hmm_ctx *ctx)
+{
+	if (ctx)
+		kref_put(&ctx->refcnt, amdxdna_hmm_ctx_release);
+}
+
 void amdxdna_gem_destroy_obj(struct amdxdna_gem_obj *abo)
 {
+	amdxdna_hmm_ctx_put(abo->hmm_ctx);
 	mutex_destroy(&abo->lock);
 	kfree(abo);
 }
@@ -353,8 +382,8 @@ static bool amdxdna_hmm_invalidate(struct mmu_interval_notifier *mni,
 			queue_work(xdna->notifier_wq, &abo->hmm_unreg_work);
 		}
 	} else {
-		if (client && list_empty(&abo->node))
-			list_add_tail(&abo->node, &client->bo_invalid_list);
+		if (abo->hmm_ctx && list_empty(&abo->node))
+			list_add_tail(&abo->node, &abo->hmm_ctx->bo_invalid_list);
 		abo->mem.map_invalid = true;
 		mapp->invalid = true;
 	}
@@ -580,19 +609,11 @@ static void amdxdna_mark_mapp_invalid(struct amdxdna_gem_obj *abo,
 				      struct vm_area_struct *vma)
 {
 	struct amdxdna_dev *xdna = to_xdna_dev(to_gobj(abo)->dev);
-	struct amdxdna_client *client;
 	struct amdxdna_umap *mapp;
-	int srcu_idx;
-
-	mutex_lock(&abo->lock);
-	client = abo->client;
-	if (client)
-		srcu_idx = srcu_read_lock(&client->hwctx_srcu);
-	mutex_unlock(&abo->lock);
 
 	down_write(&xdna->notifier_lock);
-	if (client && list_empty(&abo->node))
-		list_add_tail(&abo->node, &client->bo_invalid_list);
+	if (abo->hmm_ctx && list_empty(&abo->node))
+		list_add_tail(&abo->node, &abo->hmm_ctx->bo_invalid_list);
 	abo->mem.map_invalid = true;
 	list_for_each_entry(mapp, &abo->mem.umap_list, node) {
 		if (compare_range(mapp, vma->vm_mm, vma->vm_start, vma->vm_end)) {
@@ -601,9 +622,6 @@ static void amdxdna_mark_mapp_invalid(struct amdxdna_gem_obj *abo,
 		}
 	}
 	up_write(&xdna->notifier_lock);
-
-	if (client)
-		srcu_read_unlock(&client->hwctx_srcu, srcu_idx);
 }
 
 static int amdxdna_insert_pages(struct amdxdna_gem_obj *abo,
@@ -913,6 +931,7 @@ static void amdxdna_gem_obj_free(struct drm_gem_object *gobj)
 	down_write(&xdna->notifier_lock);
 	list_del_init(&abo->node);
 	up_write(&xdna->notifier_lock);
+	amdxdna_hmm_ctx_put(abo->hmm_ctx);
 
 	if (abo->pinned)
 		amdxdna_gem_unpin(abo);
@@ -957,6 +976,18 @@ int amdxdna_gem_obj_open(struct drm_gem_object *gobj, struct drm_file *filp)
 	abo->opened = true;
 	abo->client = client;
 	mutex_unlock(&abo->lock);
+
+	/*
+	 * Attach to the owner's hmm_ctx for the BO's lifetime. A ubuf registers
+	 * its notifiers before this, so an invalidation may already have marked
+	 * it; put it on the list it missed.
+	 */
+	down_write(&xdna->notifier_lock);
+	kref_get(&client->hmm_ctx->refcnt);
+	abo->hmm_ctx = client->hmm_ctx;
+	if (abo->mem.map_invalid && list_empty(&abo->node))
+		list_add_tail(&abo->node, &abo->hmm_ctx->bo_invalid_list);
+	up_write(&xdna->notifier_lock);
 
 	amdxdna_gem_add_bo_usage(client, abo);
 	return 0;
@@ -1835,7 +1866,7 @@ int amdxdna_client_populate_ranges(struct amdxdna_client *client)
 
 	while (true) {
 		down_write(&xdna->notifier_lock);
-		abo = list_first_entry_or_null(&client->bo_invalid_list,
+		abo = list_first_entry_or_null(&client->hmm_ctx->bo_invalid_list,
 					       struct amdxdna_gem_obj, node);
 		if (abo && !kref_get_unless_zero(&to_gobj(abo)->refcount)) {
 			/* BO is being freed — remove it and retry. */

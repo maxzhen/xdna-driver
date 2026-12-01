@@ -1980,7 +1980,7 @@ int aie4_cmd_submit(struct amdxdna_hwctx *hwctx, struct amdxdna_sched_job *job, 
 	}
 
 	down_read(&xdna->notifier_lock);
-	while (!list_empty(&client->bo_invalid_list)) {
+	while (!list_empty(&client->hmm_ctx->bo_invalid_list)) {
 		up_read(&xdna->notifier_lock);
 		ret = amdxdna_client_populate_ranges(client);
 		if (ret) {

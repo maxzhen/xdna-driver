@@ -11,6 +11,15 @@
 #include <linux/iova.h>
 #include "amdxdna_drv.h"
 
+/*
+ * Per-client HMM invalidation state that BOs refer to. A BO holds a
+ * reference until it is freed, so this outlives the client when its BOs do.
+ */
+struct amdxdna_hmm_ctx {
+	struct kref			refcnt;
+	struct list_head		bo_invalid_list; /* protected by xdna->notifier_lock */
+};
+
 struct amdxdna_umap {
 	struct mmu_interval_notifier	notifier;
 	struct hmm_range		range;
@@ -47,6 +56,8 @@ struct amdxdna_mem {
 struct amdxdna_gem_obj {
 	struct drm_gem_shmem_object	base;
 	struct amdxdna_client		*client;
+	/* Owner's hmm_ctx, set on open under xdna->notifier_lock and kept until free. */
+	struct amdxdna_hmm_ctx		*hmm_ctx;
 	u8				type;
 	bool				pinned;
 	struct mutex			lock; /* Protects: pinned, mem.kva, opened */
@@ -163,6 +174,9 @@ void amdxdna_hmm_unregister(struct amdxdna_gem_obj *abo,
 			    struct mm_struct *mm,
 			    unsigned long addr, unsigned long len);
 int amdxdna_client_populate_ranges(struct amdxdna_client *client);
+
+struct amdxdna_hmm_ctx *amdxdna_hmm_ctx_create(void);
+void amdxdna_hmm_ctx_put(struct amdxdna_hmm_ctx *ctx);
 
 int amdxdna_drm_create_bo_ioctl(struct drm_device *dev, void *data, struct drm_file *filp);
 int amdxdna_drm_get_bo_info_ioctl(struct drm_device *dev, void *data, struct drm_file *filp);
