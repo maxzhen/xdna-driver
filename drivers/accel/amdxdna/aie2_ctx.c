@@ -1264,22 +1264,13 @@ wait_unpause:
 	if (ret)
 		goto free_chain;
 
-	down_read(&xdna->notifier_lock);
-	while (!list_empty(&client->bo_invalid_list)) {
-		up_read(&xdna->notifier_lock);
-		ret = amdxdna_client_populate_ranges(client);
-		if (ret) {
-			XDNA_ERR(xdna, "Populate ranges failed, ret %d", ret);
-			goto free_chain;
-		}
-		down_read(&xdna->notifier_lock);
-	}
+	ret = amdxdna_hmm_ctx_submit_lock(hwctx);
+	if (ret)
+		goto free_chain;
 
-	mutex_lock(&hwctx->io_lock);
 	if (hwctx->priv->job_paused) {
 		/* Paused again since the wait above. */
-		mutex_unlock(&hwctx->io_lock);
-		up_read(&xdna->notifier_lock);
+		amdxdna_hmm_ctx_submit_unlock(hwctx);
 		goto wait_unpause;
 	}
 	/*
@@ -1289,8 +1280,7 @@ wait_unpause:
 	 * pauses it first, so aie2_job_run() below still finds it.
 	 */
 	if (!hwctx->priv->mbox_chann) {
-		mutex_unlock(&hwctx->io_lock);
-		up_read(&xdna->notifier_lock);
+		amdxdna_hmm_ctx_submit_unlock(hwctx);
 		ret = -ENODEV;
 		goto free_chain;
 	}
@@ -1302,9 +1292,7 @@ wait_unpause:
 	drm_syncobj_add_point(hwctx->priv->syncobj, chain, job->fence, *seq);
 	aie2_job_run(job);
 	/* job may be freed now, do not access it */
-	mutex_unlock(&hwctx->io_lock);
-
-	up_read(&xdna->notifier_lock);
+	amdxdna_hmm_ctx_submit_unlock(hwctx);
 
 	return 0;
 

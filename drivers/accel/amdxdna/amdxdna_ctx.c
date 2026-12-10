@@ -11,6 +11,7 @@
 #include <drm/drm_gem_shmem_helper.h>
 #include <drm/drm_print.h>
 #include <linux/dma-fence.h>
+#include <linux/lockdep.h>
 #include <linux/xarray.h>
 
 #define CREATE_TRACE_POINTS
@@ -239,32 +240,6 @@ static int amdxdna_hwctx_id_alloc(struct amdxdna_dev *xdna)
  * This guarantee that when hwctx and resources will be released, if user
  * doesn't call amdxdna_drm_destroy_hwctx_ioctl.
  */
-/* Caller must hold srcu_read_lock(&client->hwctx_srcu). */
-bool amdxdna_client_has_pending_jobs(struct amdxdna_client *client)
-{
-	struct amdxdna_hwctx *hwctx;
-	unsigned long hwctx_id;
-
-	amdxdna_for_each_hwctx(client, hwctx_id, hwctx) {
-		if (amdxdna_hwctx_report_state(hwctx, NULL, NULL) ==
-		    AMDXDNA_HWCTX_STATE_ACTIVE)
-			return true;
-	}
-	return false;
-}
-
-/* Caller must hold srcu_read_lock(&client->hwctx_srcu). */
-void amdxdna_client_wait_idle(struct amdxdna_client *client)
-{
-	struct amdxdna_hwctx *hwctx;
-	unsigned long hwctx_id;
-
-	amdxdna_for_each_hwctx(client, hwctx_id, hwctx)
-		wait_event(hwctx->job_free_wq,
-			   amdxdna_hwctx_report_state(hwctx, NULL, NULL) ==
-			   AMDXDNA_HWCTX_STATE_IDLE);
-}
-
 void amdxdna_hwctx_remove_all(struct amdxdna_client *client)
 {
 	struct amdxdna_dev *xdna = client->xdna;
@@ -766,10 +741,13 @@ put_bos:
 
 /*
  * Mark @job as started: from here until amdxdna_job_done() it is counted as
- * submitted to its context.
+ * submitted to its context, and the MMU notifier waits for its fence. The
+ * caller holds the submit lock (amdxdna_hmm_ctx_submit_lock()).
  */
 void amdxdna_job_start(struct amdxdna_sched_job *job)
 {
+	lockdep_assert_held(&job->hwctx->io_lock);
+	amdxdna_hmm_ctx_add_fence(job->hwctx, job->fence);
 	job->submitted = true;
 	atomic64_inc(&job->hwctx->job_submit_cnt);
 }

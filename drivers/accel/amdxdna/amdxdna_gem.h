@@ -7,9 +7,21 @@
 #define _AMDXDNA_GEM_H_
 
 #include <drm/drm_gem_shmem_helper.h>
+#include <linux/dma-resv.h>
 #include <linux/hmm.h>
 #include <linux/iova.h>
 #include "amdxdna_drv.h"
+
+/*
+ * Per-client HMM invalidation state that BOs refer to. A BO holds a
+ * reference until it is freed, so this outlives the client when its BOs do.
+ */
+struct amdxdna_hmm_ctx {
+	struct kref			refcnt;
+	struct list_head		bo_invalid_list; /* protected by xdna->notifier_lock */
+	/* Holds the fence of every counted job of the client, as BOOKKEEP. */
+	struct dma_resv			resv;
+};
 
 struct amdxdna_umap {
 	struct mmu_interval_notifier	notifier;
@@ -47,6 +59,8 @@ struct amdxdna_mem {
 struct amdxdna_gem_obj {
 	struct drm_gem_shmem_object	base;
 	struct amdxdna_client		*client;
+	/* Owner's hmm_ctx, set on open under xdna->notifier_lock and kept until free. */
+	struct amdxdna_hmm_ctx		*hmm_ctx;
 	u8				type;
 	bool				pinned;
 	struct mutex			lock; /* Protects: pinned, mem.kva, opened */
@@ -163,7 +177,12 @@ int amdxdna_hmm_register(struct amdxdna_gem_obj *abo,
 void amdxdna_hmm_unregister(struct amdxdna_gem_obj *abo,
 			    struct mm_struct *mm,
 			    unsigned long addr, unsigned long len);
-int amdxdna_client_populate_ranges(struct amdxdna_client *client);
+int amdxdna_hmm_ctx_submit_lock(struct amdxdna_hwctx *hwctx);
+void amdxdna_hmm_ctx_add_fence(struct amdxdna_hwctx *hwctx, struct dma_fence *fence);
+void amdxdna_hmm_ctx_submit_unlock(struct amdxdna_hwctx *hwctx);
+
+struct amdxdna_hmm_ctx *amdxdna_hmm_ctx_create(void);
+void amdxdna_hmm_ctx_put(struct amdxdna_hmm_ctx *ctx);
 
 int amdxdna_drm_create_bo_ioctl(struct drm_device *dev, void *data, struct drm_file *filp);
 int amdxdna_drm_get_bo_info_ioctl(struct drm_device *dev, void *data, struct drm_file *filp);

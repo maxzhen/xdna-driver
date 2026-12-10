@@ -343,8 +343,6 @@ int amdxdna_cmd_set_error(struct amdxdna_gem_obj *abo,
 void amdxdna_job_start(struct amdxdna_sched_job *job);
 void amdxdna_job_done(struct amdxdna_sched_job *job, int error);
 void amdxdna_job_cleanup(struct amdxdna_sched_job *job);
-bool amdxdna_client_has_pending_jobs(struct amdxdna_client *client);
-void amdxdna_client_wait_idle(struct amdxdna_client *client);
 void amdxdna_hwctx_remove_all(struct amdxdna_client *client);
 int amdxdna_hwctx_walk(struct amdxdna_client *client, void *arg,
 		       bool (*filter)(struct amdxdna_hwctx *hwctx, void *arg),

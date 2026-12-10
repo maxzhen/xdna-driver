@@ -1824,16 +1824,16 @@ static void update_pending_head(struct amdxdna_hwctx_priv *priv)
 					    struct amdxdna_sched_job, aie4_job_list));
 }
 
+/* Caller holds io_lock. */
 static void enqueue_pending_job(struct amdxdna_hwctx *hwctx,
 				struct amdxdna_sched_job *job)
 {
 	struct amdxdna_hwctx_priv *priv = hwctx->priv;
 
-	mutex_lock(&hwctx->io_lock);
+	lockdep_assert_held(&hwctx->io_lock);
 	list_add_tail(&job->aie4_job_list, &priv->pending_job_list);
 	job->aie4_job_state = AIE4_JOB_STATE_PENDING;
 	update_pending_head(priv);
-	mutex_unlock(&hwctx->io_lock);
 }
 
 static void cancel_pending_job(struct amdxdna_hwctx *hwctx,
@@ -1891,18 +1891,12 @@ int aie4_cmd_submit(struct amdxdna_hwctx *hwctx, struct amdxdna_sched_job *job, 
 		return -ESRCH;
 	}
 
-	down_read(&xdna->notifier_lock);
-	while (!list_empty(&client->bo_invalid_list)) {
-		up_read(&xdna->notifier_lock);
-		ret = amdxdna_client_populate_ranges(client);
-		if (ret) {
-			XDNA_ERR(xdna, "Populate ranges failed, ret %d", ret);
-			goto put_mm;
-		}
-		down_read(&xdna->notifier_lock);
-	}
+	ret = amdxdna_hmm_ctx_submit_lock(hwctx);
+	if (ret)
+		goto put_mm;
 	amdxdna_job_start(job);
-	up_read(&xdna->notifier_lock);
+	enqueue_pending_job(hwctx, job);
+	amdxdna_hmm_ctx_submit_unlock(hwctx);
 
 	/*
 	 * Wait until this job is at the head of the pending list before touching
@@ -1918,7 +1912,6 @@ int aie4_cmd_submit(struct amdxdna_hwctx *hwctx, struct amdxdna_sched_job *job, 
 	 * reconnect: it unwinds with -ECONNRESET or -ENODEV, and only a fatal
 	 * signal interrupts it meanwhile.
 	 */
-	enqueue_pending_job(hwctx, job);
 	ret = wait_event_interruptible(priv->job_list_wq,
 				       READ_ONCE(priv->pending_head) == job);
 	if (ret)
