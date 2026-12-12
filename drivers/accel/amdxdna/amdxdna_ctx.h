@@ -231,6 +231,23 @@ amdxdna_hwctx_report_state(struct amdxdna_hwctx *hwctx,
 		AMDXDNA_HWCTX_STATE_IDLE : AMDXDNA_HWCTX_STATE_ACTIVE;
 }
 
+/*
+ * True once every job counted on @hwctx is freed. Unlike
+ * amdxdna_hwctx_report_state(), which reports a ctx without a fw context as
+ * idle, this counts the jobs of such a ctx too: it may still have counted
+ * jobs, as AIE4 destroys the fw context before its job worker frees the jobs
+ * left on it. The MMU notifier waits for this, and so does suspend before it
+ * destroys the fw context. Runs as a wait_event() condition, so it must not
+ * sleep.
+ */
+static inline bool amdxdna_hwctx_jobs_drained(struct amdxdna_hwctx *hwctx)
+{
+	/* Read completions first: avoid stale-submit false idle on concurrent submit. */
+	u64 freed = atomic64_read(&hwctx->job_free_cnt);
+
+	return atomic64_read(&hwctx->job_submit_cnt) == freed;
+}
+
 enum amdxdna_job_opcode {
 	DEFAULT_IO,
 	SYNC_DEBUG_BO,
